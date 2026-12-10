@@ -1,7 +1,9 @@
 import { MODULE_BY_KEY } from '@/data/modules'
-import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
+import { allRows, applyDatasetProfile, currentProfile, listRows, resetRows, saveRows } from '@/data/local-store'
+import type { DatasetProfile } from '@/data/seed'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import type { ActionContext, DetailOption } from '@/domain'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -14,19 +16,36 @@ export function moduleMeta(key: string): ModuleMeta {
   return meta
 }
 
-export function filterRows(rows: EntryRow[], filters: Record<string, string>): EntryRow[] {
+// exact 里标记为 true 的字段按完整值比对（知道完整编号时用），其余保持子串检索。
+export function filterRows(
+  rows: EntryRow[],
+  filters: Record<string, string>,
+  exact: Record<string, boolean> = {},
+): EntryRow[] {
   const pairs = Object.entries(filters).filter(([, value]) => value.trim() !== '')
   if (pairs.length === 0) {
     return rows
   }
   return rows.filter((row) =>
-    pairs.every(([field, value]) => String(row[field] ?? '').includes(value.trim())),
+    pairs.every(([field, value]) => {
+      const cell = String(row[field] ?? '')
+      const needle = value.trim()
+      return exact[field] ? cell === needle : cell.includes(needle)
+    }),
   )
 }
 
-export function listEntries(key: string, filters: Record<string, string> = {}): PageResult {
-  const matched = filterRows(listRows(key), filters)
-  return { items: matched, total: matched.length, page: 1, size: matched.length }
+export function listEntries(
+  key: string,
+  filters: Record<string, string> = {},
+  exact: Record<string, boolean> = {},
+  page = 1,
+  size = 50,
+): PageResult {
+  const matched = filterRows(listRows(key), filters, exact)
+  const safePage = Math.max(1, page)
+  const start = (safePage - 1) * size
+  return { items: matched.slice(start, start + size), total: matched.length, page: safePage, size }
 }
 
 export function createEntry(key: string, values: Record<string, string>): ActionResult {
@@ -48,9 +67,47 @@ export function createEntry(key: string, values: Record<string, string>): Action
   return { ok: true, message: `${meta.entity}已登记` }
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+function actionContext(): ActionContext {
+  return { calibrations: listRows('calibration'), readings: listRows('tsreading') }
+}
+
+export type ActionDetailSpec = {
+  ok: boolean
+  message?: string
+  select?: { field: string; title: string; options: DetailOption[] }
+}
+
+// 执行动作前先问领域模块：需要复核员补充选择（如选定校准登记）就返回选项，
+// 业务上走不通（如缺少合用校准）就直接给出失败原因，记录保持原样。
+export function prepareActionDetail(key: string, id: number, action: string): ActionDetailSpec {
   const meta = moduleMeta(key)
-  const target = domainFor(key).actionTarget(action)
+  const domain = domainFor(key)
+  if (!domain.actionDetail) {
+    return { ok: true }
+  }
+  const row = listRows(key).find((item) => Number(item.id) === id)
+  if (!row) {
+    return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
+  }
+  const detail = domain.actionDetail(row, action, actionContext())
+  if (!detail) {
+    return { ok: true }
+  }
+  if (!detail.ok) {
+    return { ok: false, message: detail.message }
+  }
+  return { ok: true, select: { field: detail.field, title: detail.title, options: detail.options } }
+}
+
+export function runAction(
+  key: string,
+  id: number,
+  action: string,
+  detail: Record<string, string> = {},
+): ActionResult {
+  const meta = moduleMeta(key)
+  const domain = domainFor(key)
+  const target = domain.actionTarget(action)
   if (!target) {
     return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
   }
@@ -58,6 +115,14 @@ export function runAction(key: string, id: number, action: string): ActionResult
   const index = rows.findIndex((row) => Number(row.id) === id)
   if (index < 0) {
     return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
+  }
+  let patch: Record<string, string> = {}
+  if (domain.prepareAction) {
+    const outcome = domain.prepareAction(rows[index], action, detail, actionContext())
+    if (!outcome.ok) {
+      return { ok: false, message: outcome.message ?? `${meta.entity}无法${action}` }
+    }
+    patch = outcome.patch ?? {}
   }
   const hold = meta.hold
   if (hold && action === hold.action) {
@@ -69,6 +134,7 @@ export function runAction(key: string, id: number, action: string): ActionResult
   const lastStatus = meta.statuses[meta.statuses.length - 1]
   const updated: EntryRow = {
     ...rows[index],
+    ...patch,
     status: target,
     pending: target !== lastStatus && target !== '已确认',
     abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
@@ -84,6 +150,15 @@ export function resetModule(key: string): PageResult {
   return listEntries(key)
 }
 
+// 数据档：小档 24 条校准 / 大档 6000 条校准，有关记录两档一致。
+export function loadDatasetProfile(profile: DatasetProfile): void {
+  applyDatasetProfile(profile)
+}
+
+export function datasetProfile(): DatasetProfile {
+  return currentProfile()
+}
+
 function csvCell(value: unknown): string {
   let text = value === null || value === undefined ? '' : String(value)
   if (/^[=+@-]/.test(text)) text = `'${text}`
@@ -93,18 +168,23 @@ function csvCell(value: unknown): string {
 export function exportEntries(
   key: string,
   filters: Record<string, string> = {},
+  exact: Record<string, boolean> = {},
 ): { filename: string; content: string } {
   const meta = moduleMeta(key)
   const header = ['id', ...meta.fields, 'status']
   const lines = [header.map(csvCell).join(',')]
-  for (const row of filterRows(listRows(key), filters)) {
+  for (const row of filterRows(listRows(key), filters, exact)) {
     lines.push([row.id, ...meta.fields.map((field) => row[field] ?? ''), row.status].map(csvCell).join(','))
   }
   return { filename: `${meta.key}.csv`, content: `\uFEFF${lines.join('\n')}` }
 }
 
-export function downloadEntries(key: string, filters: Record<string, string> = {}): void {
-  const { filename, content } = exportEntries(key, filters)
+export function downloadEntries(
+  key: string,
+  filters: Record<string, string> = {},
+  exact: Record<string, boolean> = {},
+): void {
+  const { filename, content } = exportEntries(key, filters, exact)
   const blob = new Blob([content], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const anchor = document.createElement('a')

@@ -28,10 +28,18 @@
       </span>
     </p>
 
-    <form class="filter-bar" @submit.prevent="reload">
+    <form class="filter-bar" @submit.prevent="submitQuery">
       <label v-for="field in filterFields" :key="field" class="filter-item">
         <span>{{ field }}</span>
         <input v-model="filters[field]" :data-testid="`filter-${field}`" :placeholder="`按${field}检索`" />
+        <label v-if="exactCapable(field)" class="exact-toggle">
+          <input
+            v-model="exact[field]"
+            type="checkbox"
+            :data-testid="`exact-${field}`"
+          />
+          精确
+        </label>
       </label>
       <button class="btn" data-testid="query" type="submit">查询</button>
       <button class="btn ghost" data-testid="reset" type="button" @click="resetFilters">重置条件</button>
@@ -70,12 +78,22 @@
       </tbody>
     </table></div>
 
+    <div class="pager">
+      <button class="btn ghost" data-testid="prev-page" type="button" :disabled="page <= 1" @click="turnPage(-1)">
+        上一页
+      </button>
+      <span data-testid="page-info">第 {{ page }} / {{ pageCount }} 页</span>
+      <button class="btn ghost" data-testid="next-page" type="button" :disabled="page >= pageCount" @click="turnPage(1)">
+        下一页
+      </button>
+    </div>
+
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
         <label v-for="field in meta.fields" :key="field" class="create-field">
           <span>{{ field }}</span>
-          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
+          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="requiredFields.includes(field)" />
         </label>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
@@ -86,9 +104,29 @@
       </form>
     </div>
 
+    <div v-if="actionDetail" class="modal-backdrop" data-testid="action-detail-modal">
+      <form class="modal" @submit.prevent="submitActionDetail">
+        <h3>{{ actionDetail.title }}</h3>
+        <label class="create-field">
+          <span>{{ actionDetail.field }}</span>
+          <select v-model="actionDetailValue" data-testid="action-detail-select">
+            <option v-for="option in actionDetail.options" :key="option.value" :value="option.value">
+              {{ option.label }}
+            </option>
+          </select>
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="actionDetail = null">取消</button>
+          <button class="btn primary" data-testid="action-detail-submit" type="submit" :disabled="!actionDetailValue">
+            确认{{ actionDetail.action }}
+          </button>
+        </div>
+      </form>
+    </div>
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <span v-if="errorMessage" class="error-text" data-testid="error-message">{{ errorMessage }}</span>
     </footer>
   </section>
 </template>
@@ -101,6 +139,7 @@ import {
   downloadEntries,
   listEntries,
   moduleMeta,
+  prepareActionDetail,
   runAction as applyAction,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
@@ -111,10 +150,24 @@ const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
 const filters = ref<Record<string, string>>({})
-const filterFields = meta.fields.slice(0, 3)
+const exact = ref<Record<string, boolean>>({})
+const filterFields = meta.filterFields ?? meta.fields.slice(0, 3)
+const requiredFields = meta.requiredFields ?? meta.fields.slice(0, 3)
+const page = ref(1)
+const PAGE_SIZE = 25
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const actionDetail = ref<{
+  action: string
+  rowId: number
+  field: string
+  title: string
+  options: { value: string; label: string }[]
+} | null>(null)
+const actionDetailValue = ref('')
+
+const pageCount = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -130,15 +183,33 @@ const statusSummary = computed(() =>
   })),
 )
 
+function exactCapable(field: string): boolean {
+  return (meta.exactFields ?? []).includes(field)
+}
+
+function submitQuery() {
+  page.value = 1
+  void reload()
+}
+
 function resetFilters() {
   filters.value = {}
+  exact.value = {}
+  page.value = 1
+  void reload()
+}
+
+function turnPage(delta: number) {
+  const next = page.value + delta
+  if (next < 1 || next > pageCount.value) return
+  page.value = next
   void reload()
 }
 
 async function exportRows() {
   errorMessage.value = ''
   try {
-    await downloadEntries(meta.key, filters.value)
+    await downloadEntries(meta.key, filters.value, exact.value)
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '导出失败'
   }
@@ -168,8 +239,31 @@ async function submitCreate() {
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
   try {
+    const prep = prepareActionDetail(meta.key, Number(row.id), action)
+    if (!prep.ok) throw new Error(prep.message ?? '动作无法执行')
+    if (prep.select) {
+      actionDetail.value = { action, rowId: Number(row.id), ...prep.select }
+      actionDetailValue.value = prep.select.options[0]?.value ?? ''
+      return
+    }
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  }
+}
+
+async function submitActionDetail() {
+  const detail = actionDetail.value
+  if (!detail) return
+  errorMessage.value = ''
+  try {
+    const result = await applyAction(meta.key, detail.rowId, detail.action, {
+      [detail.field]: actionDetailValue.value,
+    })
+    if (!result.ok) throw new Error(result.message)
+    actionDetail.value = null
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
@@ -181,7 +275,7 @@ async function reload() {
   const current = ++requestNumber
   errorMessage.value = ''
   try {
-    const payload = await listEntries(meta.key, filters.value)
+    const payload = await listEntries(meta.key, filters.value, exact.value, page.value, PAGE_SIZE)
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
@@ -192,3 +286,30 @@ async function reload() {
 
 onMounted(reload)
 </script>
+
+<style scoped>
+.exact-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.pager {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.create-field select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  font: inherit;
+}
+</style>
